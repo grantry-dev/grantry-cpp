@@ -1809,6 +1809,68 @@ class ClientImpl : public Client, public std::enable_shared_from_this<ClientImpl
     return result;
   }
 
+  /*
+   * Native V2 (0435): an application's file, stamped for the signed-in person where it gives every
+   * download its own build. A unique copy's hash exists only once the server has stamped it, so it
+   * rides beside the bytes in `X-Grantry-Build-Digest`, signed for this application, this person and
+   * this call's nonce in `X-Grantry-Build-Signature` as a file's checksum is: whoever can change the
+   * bytes on the way can change a bare digest too, and cannot sign one.
+   */
+  Result<std::vector<std::uint8_t>> DownloadApp(const std::string& app_id) override {
+    Result<std::vector<std::uint8_t>> result;
+    constexpr std::size_t kMaxAppBytes = 256 * 1024 * 1024;
+
+    // Fresh per call, never reused. See GetVariable.
+    std::string nonce;
+    if (!NewNonce(nonce)) {
+      result.error = MakeError(ErrorKind::kTransport,
+                               "The system random number generator is unavailable.");
+      return result;
+    }
+
+    internal::HttpResponse response;
+    Error error = Send("GET",
+                       "/v1/client/apps/" + PercentEncode(app_id) + "/download",
+                       std::string(),
+                       response,
+                       nonce,
+                       false,
+                       std::string(),
+                       0,
+                       kMaxAppBytes);
+    if (error) {
+      result.error = error;
+      return result;
+    }
+    std::vector<std::uint8_t> bytes(response.body.begin(), response.body.end());
+    const auto header = response.headers.find("x-grantry-build-digest");
+    std::string expected = header == response.headers.end() ? std::string() : header->second;
+    for (char& c : expected) {
+      if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
+    }
+
+    // Against the id asked for, never one the response names. Signed out, there is none to check.
+    const auto signature = response.headers.find("x-grantry-build-signature");
+    Error verification = VerifyResourceSignature(
+        signature == response.headers.end() ? std::string() : signature->second, "app", app_id,
+        expected, nonce);
+    if (verification) {
+      result.error = verification;
+      return result;
+    }
+    const std::string actual = internal::Hex(internal::Sha256(bytes));
+    if (expected.empty() || !internal::FixedTimeEquals(actual, expected)) {
+      result.error.kind = ErrorKind::kVerification;
+      result.error.verification = VerificationFailure::kContentMismatch;
+      result.error.message =
+          "The application did not arrive whole: its bytes do not match the digest Grantry sent with "
+          "them. Do not run it; download it again.";
+      return result;
+    }
+    result.value = std::move(bytes);
+    return result;
+  }
+
   Status ChangeEmail(const std::string& new_email,
                      const std::string& current_password,
                      const std::string& redirect_url) override {
@@ -2854,7 +2916,15 @@ class ClientImpl : public Client, public std::enable_shared_from_this<ClientImpl
   Error VerifySignedResource(const internal::Json& document, const std::string& kind,
                              const std::string& key, const std::string& digest,
                              const std::string& nonce) {
-    const std::string signature = document.GetString("signature").value_or(std::string());
+    return VerifyResourceSignature(document.GetString("signature").value_or(std::string()), kind,
+                                   key, digest, nonce);
+  }
+
+  /// The same check on a signature that arrived on its own: an application download's
+  /// `X-Grantry-Build-Signature` (Native V2, 0435), which signs a digest made in that response.
+  Error VerifyResourceSignature(const std::string& signature, const std::string& kind,
+                                const std::string& key, const std::string& digest,
+                                const std::string& nonce) {
 
     if (signature.empty()) {
       bool signed_in = false;
@@ -3387,7 +3457,7 @@ Result<std::shared_ptr<Client>> Client::Create(Options options) {
  * sources without the CMake file; keep it equal to that line.
  */
 #ifndef GRANTRY_VERSION
-#define GRANTRY_VERSION "0.3.0"
+#define GRANTRY_VERSION "0.4.0"
 #endif
 
 const char* Version() { return GRANTRY_VERSION; }

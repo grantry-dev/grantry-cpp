@@ -2028,6 +2028,20 @@ class Client {
   /// process spends. Stream to disk yourself if you ship files that large.
   virtual Result<std::vector<std::uint8_t>> Download(const std::string& file_id) = 0;
 
+  /// Download a Native V2 application by its id (`napp_…`), from the application rather than
+  /// from Files.
+  ///
+  /// ⚠️ WITH UNIQUE BUILDS ON, THE COPY IS YOURS. Grantry stamps a copy for the signed-in
+  /// person, so it hashes differently from everybody else's and signs in only them; a copy
+  /// passed to somebody else is refused at their sign-in. That needs a session: signed out, the
+  /// call fails with `kUnauthorized`. With unique builds off, everybody gets the uploaded file.
+  ///
+  /// The bytes are hashed and compared with the digest the server sent beside them, which is
+  /// signed for this application, the signed-in person and this call as a file's checksum is; a
+  /// mismatch, or no signature while signed in, is an error. Bounded at 256 MB, refused rather
+  /// than buffered past it.
+  virtual Result<std::vector<std::uint8_t>> DownloadApp(const std::string& app_id) = 0;
+
   /// Change the signed-in account's email address.
   ///
   /// ⚠️ THE ADDRESS DOES NOT MOVE UNTIL THE NEW ONE IS CONFIRMED, which is
