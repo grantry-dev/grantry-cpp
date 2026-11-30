@@ -1871,6 +1871,60 @@ class ClientImpl : public Client, public std::enable_shared_from_this<ClientImpl
     return result;
   }
 
+  Result<AppInfo> GetApp(const std::string& app_id) override {
+    Result<AppInfo> result;
+    internal::HttpResponse response;
+    result.error = Send("GET", "/v1/client/apps/" + PercentEncode(app_id), std::string(), response);
+    if (result.error) return result;
+
+    internal::Json document;
+    if (!internal::Json::Parse(response.body, document)) {
+      result.error = MakeError(ErrorKind::kApi, "The application response was not JSON.");
+      return result;
+    }
+    AppInfo app;
+    app.id = document.GetString("id").value_or(app_id);
+    app.name = document.GetString("name").value_or(std::string());
+    app.version = document.GetInt("version").value_or(0);
+    app.file_name = document.GetString("fileName").value_or(std::string());
+    app.unique_builds = document.GetBool("uniqueBuilds");
+    app.sign_in_required = document.GetBool("signInRequired");
+    app.plan_required = document.GetBool("planRequired");
+    result.value = std::move(app);
+    return result;
+  }
+
+  /*
+   * Native V2: a worker handed a token confirms its OWN build for the token's person. Sent with this
+   * program's hash and machine, as every request is, and no session: the API runs what a sign-in
+   * runs for this build (owner, retired, plan lock, device lock) against the token's person.
+   */
+  Result<BuildConfirmation> ConfirmBuild(const std::string& access_token) override {
+    Result<BuildConfirmation> result;
+    if (access_token.empty()) {
+      result.error = MakeError(ErrorKind::kApi, "There is no token to confirm this build for.");
+      return result;
+    }
+    std::map<std::string, std::string> body;
+    body["token"] = access_token;
+    internal::HttpResponse response;
+    result.error = Send("POST", "/v1/client/apps/confirm", Json::Serialize(body), response);
+    if (result.error) return result;
+
+    internal::Json document;
+    if (!internal::Json::Parse(response.body, document) || !document.GetBool("confirmed")) {
+      result.error = MakeError(ErrorKind::kApi, "Grantry did not confirm this build.");
+      return result;
+    }
+    BuildConfirmation confirmation;
+    confirmation.user_id = document.GetString("userId").value_or(std::string());
+    confirmation.build_id = document.GetString("buildId").value_or(std::string());
+    const internal::Json* app = document.Find("app");
+    if (app && app->is_object()) confirmation.app_id = app->GetString("id").value_or(std::string());
+    result.value = std::move(confirmation);
+    return result;
+  }
+
   Status ChangeEmail(const std::string& new_email,
                      const std::string& current_password,
                      const std::string& redirect_url) override {
@@ -3457,7 +3511,7 @@ Result<std::shared_ptr<Client>> Client::Create(Options options) {
  * sources without the CMake file; keep it equal to that line.
  */
 #ifndef GRANTRY_VERSION
-#define GRANTRY_VERSION "0.4.0"
+#define GRANTRY_VERSION "0.5.0"
 #endif
 
 const char* Version() { return GRANTRY_VERSION; }

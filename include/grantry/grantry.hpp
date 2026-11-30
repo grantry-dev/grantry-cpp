@@ -544,6 +544,33 @@ struct File {
   std::string content_type;
 };
 
+/// A Native V2 application as the API describes it to this caller (`GetApp`).
+struct AppInfo {
+  /// `napp_…`: what `DownloadApp` and `GetApp` take.
+  std::string id;
+  std::string name;
+  /// Counts uploads. A launcher that keeps a downloaded copy downloads again when this moves past
+  /// the one it kept: a new upload stops every older build at once.
+  std::int64_t version = 0;
+  /// The uploaded file's name. ⚠️ The merchant's text: never a path as it stands.
+  std::string file_name;
+  /// Every download is a copy stamped for the signed-in person.
+  bool unique_builds = false;
+  /// A download would answer 401 for this caller: unique builds, and nobody signed in.
+  bool sign_in_required = false;
+  /// A download would answer 403 for this caller: the application's plan lock.
+  bool plan_required = false;
+};
+
+/// What `ConfirmBuild` answers when this program may run for the token's person.
+struct BuildConfirmation {
+  /// The person the token names (`user_…`), the same as `VerifyAccessToken`'s.
+  std::string user_id;
+  /// This program's application (`napp_…`) and build (`nbld_…`).
+  std::string app_id;
+  std::string build_id;
+};
+
 /// One machine this account is activated on.
 ///
 /// ⚠️ THERE IS NO ANCHOR HERE, only a label. The server stores an HMAC of
@@ -2041,6 +2068,33 @@ class Client {
   /// mismatch, or no signature while signed in, is an error. Bounded at 256 MB, refused rather
   /// than buffered past it.
   virtual Result<std::vector<std::uint8_t>> DownloadApp(const std::string& app_id) = 0;
+
+  /// Describe a Native V2 application (`napp_…`): its version, its file's name, and whether a
+  /// download would need a sign-in or a plan this caller lacks.
+  ///
+  /// For a launcher that keeps the worker it downloaded: ask on start, and download again only
+  /// when `version` has moved past the copy kept. Every download makes a new build, so
+  /// downloading on every start fills the application's Builds list for nothing.
+  virtual Result<AppInfo> GetApp(const std::string& app_id) = 0;
+
+  /// Confirm that THIS program may run for the person `access_token` names (Native V2).
+  ///
+  /// For a worker handed a token by a launcher (`GetIdentity` in the launcher, then over a pipe).
+  /// `VerifyAccessToken` is offline and sees only the token; this asks Grantry, presenting this
+  /// program's own build, and passes only when:
+  ///
+  ///   - the token is Grantry's, for this environment, and its sign-in has not ended
+  ///   - this program is a live build of a Native V2 application: not revoked, not replaced by a
+  ///     newer upload, and with unique builds, stamped for the token's person
+  ///   - the person holds one of the application's plans, where it is plan locked
+  ///   - this machine has a seat on the application, where it is device locked (taking one if
+  ///     there is room)
+  ///
+  /// Call it once on start, after `VerifyAccessToken`, and refuse to work when it fails:
+  /// `ErrorKind::kApi` with `code` "application_unrecognised" (another account's copy, or
+  /// retired: download again), "plan_required", "device_limit_reached", or status 401 (sign in
+  /// again). No session is needed or held.
+  virtual Result<BuildConfirmation> ConfirmBuild(const std::string& access_token) = 0;
 
   /// Change the signed-in account's email address.
   ///
