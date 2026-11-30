@@ -1407,6 +1407,10 @@ class ClientImpl : public Client, public std::enable_shared_from_this<ClientImpl
         entry.GetString("currentPeriodEnd").value_or(std::string());
     std::optional<std::int64_t> days = entry.GetInt("expiresInDays");
     if (days) subscription.expires_in_days = static_cast<int>(*days);
+    subscription.id = entry.GetString("id").value_or(std::string());
+    subscription.started_at = entry.GetString("createdAt").value_or(std::string());
+    subscription.trial_end = entry.GetString("trialEnd").value_or(std::string());
+    subscription.past_due_since = entry.GetString("pastDueSince").value_or(std::string());
 
     const internal::Json* interval = entry.Find("interval");
     if (interval != nullptr && interval->is_object()) {
@@ -1922,6 +1926,112 @@ class ClientImpl : public Client, public std::enable_shared_from_this<ClientImpl
     const internal::Json* app = document.Find("app");
     if (app && app->is_object()) confirmation.app_id = app->GetString("id").value_or(std::string());
     result.value = std::move(confirmation);
+    return result;
+  }
+
+  Result<User> GetUser() override {
+    Result<User> result;
+    internal::HttpResponse response;
+    result.error = Send("GET", "/v1/client/me", std::string(), response);
+    if (result.error) return result;
+
+    /*
+     * Signed out is an ordinary answer here: `{"user": null}`, or nothing at all when the server has
+     * just cleared a session it no longer recognises.
+     */
+    internal::Json document;
+    const internal::Json* user = nullptr;
+    if (!response.body.empty() && internal::Json::Parse(response.body, document)) user = document.Find("user");
+    if (user == nullptr || !user->is_object()) {
+      result.error = MakeError(ErrorKind::kNotSignedIn, "Nobody is signed in.");
+      return result;
+    }
+    User out;
+    out.id = user->GetString("id").value_or(std::string());
+    out.email = user->GetString("email").value_or(std::string());
+    out.email_verified = user->GetBool("emailVerified");
+    out.username = user->GetString("username").value_or(std::string());
+    out.avatar_url = user->GetString("avatarUrl").value_or(std::string());
+    out.has_password = user->GetBool("hasPassword");
+    result.value = std::move(out);
+    return result;
+  }
+
+  Result<Profile> GetProfile() override {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!session_.has_value()) {
+        Result<Profile> result;
+        result.error = MakeError(ErrorKind::kNotSignedIn, "Nobody is signed in.");
+        return result;
+      }
+    }
+    return ReadProfile("/v1/client/profiles/me");
+  }
+
+  Result<Profile> GetProfile(const std::string& user_id) override {
+    if (user_id.empty()) {
+      Result<Profile> result;
+      result.error = MakeError(ErrorKind::kInvalidArgument, "Name the user whose profile to read.");
+      return result;
+    }
+    return ReadProfile("/v1/client/profiles/" + PercentEncode(user_id));
+  }
+
+  /// One profile, own or public: the two answer in the same field names.
+  Result<Profile> ReadProfile(const std::string& path) {
+    Result<Profile> result;
+    internal::HttpResponse response;
+    result.error = Send("GET", path, std::string(), response);
+    if (result.error) return result;
+
+    internal::Json document;
+    if (!internal::Json::Parse(response.body, document) || !document.is_object()) {
+      result.error = MakeError(ErrorKind::kApi, "The profile response was not JSON.");
+      return result;
+    }
+    const auto text = [](const internal::Json& from, const char* key) {
+      return from.GetString(key).value_or(std::string());
+    };
+    Profile profile;
+    profile.id = text(document, "id");
+    profile.username = text(document, "username");
+    profile.avatar_url = text(document, "avatarUrl");
+    profile.display_name = text(document, "displayName");
+    profile.bio = text(document, "bio");
+    profile.pronouns = text(document, "pronouns");
+    profile.banner_url = text(document, "bannerUrl");
+    profile.visibility = text(document, "visibility");
+    profile.is_private = document.GetBool("private");
+    profile.member_since = text(document, "memberSince");
+    if (const internal::Json* status = document.Find("status"); status && status->is_object()) {
+      profile.status_text = text(*status, "text");
+      profile.status_expires_at = text(*status, "expiresAt");
+    }
+    if (const internal::Json* theme = document.Find("theme"); theme && theme->is_object()) {
+      profile.theme_top = text(*theme, "top");
+      profile.theme_bottom = text(*theme, "bottom");
+    }
+    if (const internal::Json* badges = document.Find("badges"); badges && badges->is_array()) {
+      for (const internal::Json& entry : badges->array) {
+        if (!entry.is_object()) continue;
+        ProfileBadge badge;
+        badge.id = text(entry, "id");
+        badge.name = text(entry, "name");
+        badge.description = text(entry, "description");
+        badge.shape = text(entry, "shape");
+        badge.colour = text(entry, "colour");
+        badge.image_url = text(entry, "imageUrl");
+        badge.since = text(entry, "since");
+        if (const internal::Json* tier = entry.Find("tier"); tier && tier->is_object()) {
+          badge.tier_name = text(*tier, "name");
+          badge.tier_colour = text(*tier, "colour");
+          badge.tier_top = tier->GetBool("top");
+        }
+        profile.badges.push_back(std::move(badge));
+      }
+    }
+    result.value = std::move(profile);
     return result;
   }
 
@@ -3511,7 +3621,7 @@ Result<std::shared_ptr<Client>> Client::Create(Options options) {
  * sources without the CMake file; keep it equal to that line.
  */
 #ifndef GRANTRY_VERSION
-#define GRANTRY_VERSION "0.5.0"
+#define GRANTRY_VERSION "0.6.0"
 #endif
 
 const char* Version() { return GRANTRY_VERSION; }

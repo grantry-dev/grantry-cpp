@@ -65,7 +65,7 @@ cmake --install build --prefix /opt/grantry
 ```
 
 ```cmake
-find_package(grantry 0.5 CONFIG REQUIRED)   # -DCMAKE_PREFIX_PATH=/opt/grantry
+find_package(grantry 0.6 CONFIG REQUIRED)   # -DCMAKE_PREFIX_PATH=/opt/grantry
 target_link_libraries(your_app PRIVATE grantry::grantry)
 ```
 
@@ -226,6 +226,46 @@ stdin, never on the command line or in the environment, which other processes
 can read. The token lives a minute, so long work asks the application for a new
 one. The helper never needs the session itself.
 
+With Native V2, a helper downloaded as its own application also confirms its own
+copy with Grantry before it works:
+
+```cpp
+grantry::Result<grantry::BuildConfirmation> confirmed = helper_client->ConfirmBuild(token);
+if (!confirmed.ok()) return 1;  // another account's copy, retired, no plan, or no seat
+```
+
+`ConfirmBuild` presents the helper's own build and checks, for the token's user,
+that the sign-in is still open, the copy is theirs and current, they hold one of
+the application's plans, and the machine has a seat. A launcher that keeps the
+helper it downloaded calls `GetApp(app_id)` on start and downloads again with
+`DownloadApp` only when `version` has moved on.
+
+### Show who is signed in
+
+`GetUser` reads the signed-in account: email, username and profile picture.
+`GetProfile` reads a Better Profile, the user's own or anybody's by id:
+
+```cpp
+grantry::Result<grantry::User> user = client->GetUser();
+if (user.ok()) {
+  show(user->username.empty() ? user->email : user->username);
+  load_picture(user->avatar_url);  // empty when there is none
+}
+
+grantry::Result<grantry::Profile> profile = client->GetProfile();  // or GetProfile("user_...")
+if (profile.ok()) {
+  show(profile->display_name, profile->bio, profile->status_text, profile->pronouns);
+  load_picture(profile->banner_url);
+  for (const grantry::ProfileBadge& badge : profile->badges) show_badge(badge.name, badge.image_url);
+}
+```
+
+None of this is on the signed token and none of it should decide what somebody
+may do; read `GetIdentity` for plans and features. Profile fields the merchant
+hides, or keeps for plans the user does not hold, come back empty, and a private
+profile carries only the id, username and picture. With Better Profiles off,
+`GetProfile` fails with a 404.
+
 ---
 
 ## What it verifies, on every token
@@ -297,6 +337,27 @@ feature.
 
 Limits will return when they can be counted properly. Until then, count what
 you meter in your own database, where you already know the numbers.
+
+### Everything a user holds
+
+`GetSubscriptions` lists every plan or product the signed-in user holds, each
+with its own dates: the one ending last first, lifetime before anything dated.
+
+```cpp
+auto held = client->GetSubscriptions();
+if (held.ok()) {
+  for (const grantry::Subscription& product : *held) {
+    // product.plan_name, product.status ("active", "trialing", "past_due")
+    // product.started_at                       when they got it
+    // product.current_period_end               empty for lifetime
+    // product.expires_in_days                  nullopt for lifetime
+    // product.cancel_at_period_end, product.trial_end
+  }
+}
+```
+
+Use it to show access, never to grant it: the signed `plan_keys()` on the
+identity is the gate. `GetSubscription` (singular) is only the first entry.
 
 ### Hearing about a plan change
 

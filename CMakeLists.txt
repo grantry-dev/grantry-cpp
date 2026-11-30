@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(grantry
-    VERSION 0.5.0
+    VERSION 0.6.0
     DESCRIPTION "Identity, access and entitlements for native C++ applications"
     HOMEPAGE_URL "https://grantry.dev"
     LANGUAGES CXX)
@@ -153,7 +153,7 @@ endif()
 #
 # find_package(grantry CONFIG) support:
 #
-#   find_package(grantry 0.5 CONFIG REQUIRED)
+#   find_package(grantry 0.6 CONFIG REQUIRED)
 #   target_link_libraries(your_app PRIVATE grantry::grantry)
 #
 # ⚠️ SameMinorVersion WHILE THE MAJOR IS ZERO. Before 1.0 a minor release may

@@ -562,6 +562,71 @@ struct AppInfo {
   bool plan_required = false;
 };
 
+/// The signed-in user, as `GetUser` reads them: what an account screen or a header shows.
+///
+/// ⚠️ DISPLAY TEXT, NOT AUTHORITY. None of this is on the signed token, and none of it should decide
+/// what somebody may do: read `GetIdentity` (plans, features) for that.
+struct User {
+  /// `user_…`, the same as `Identity::user_id`.
+  std::string id;
+  std::string email;
+  bool email_verified = false;
+  /// Empty when the environment does not use usernames, or none is set.
+  std::string username;
+  /// The profile picture's URL (uploaded, or from a social sign-in). Empty when there is none.
+  std::string avatar_url;
+  /// Whether the account has a password, for "Change password" against "Set a password".
+  bool has_password = false;
+};
+
+/// One badge a profile wears (Better Profiles).
+struct ProfileBadge {
+  std::string id;
+  std::string name;
+  std::string description;
+  /// How the badge is drawn when it has no picture: its shape name and `#rrggbb` colour.
+  std::string shape;
+  std::string colour;
+  /// The badge's picture, when the merchant gave it one. Empty otherwise.
+  std::string image_url;
+  /// When they first wore it, ISO 8601; empty where unknown.
+  std::string since;
+  /// A laddered badge's step: its name and colour, and whether it is the top step. Empty and false
+  /// for a badge with no ladder.
+  std::string tier_name;
+  std::string tier_colour;
+  bool tier_top = false;
+};
+
+/// A Better Profile: the signed-in user's own (`GetProfile()`), or another user's public one
+/// (`GetProfile(user_id)`).
+///
+/// ⚠️ A FIELD IS EMPTY WHEN IT IS NOT SHOWN, not only when it is unset: the merchant turns fields on
+/// and off and may unlock them by plan. A private profile (`is_private`) carries only `id`,
+/// `username` and `avatar_url`.
+struct Profile {
+  std::string id;
+  std::string username;
+  std::string avatar_url;
+  /// The name the profile is headed by; empty means show the username.
+  std::string display_name;
+  std::string bio;
+  /// A short status and when it clears (ISO 8601, empty for never). Empty when none is set.
+  std::string status_text;
+  std::string status_expires_at;
+  std::string pronouns;
+  std::string banner_url;
+  /// The profile's two theme colours, `#rrggbb`, top and bottom. Empty when none is chosen.
+  std::string theme_top;
+  std::string theme_bottom;
+  /// "public" or "private".
+  std::string visibility;
+  bool is_private = false;
+  /// When they joined (ISO 8601), on another user's profile while the merchant shows it.
+  std::string member_since;
+  std::vector<ProfileBadge> badges;
+};
+
 /// What `ConfirmBuild` answers when this program may run for the token's person.
 struct BuildConfirmation {
   /// The person the token names (`user_…`), the same as `VerifyAccessToken`'s.
@@ -964,10 +1029,21 @@ struct Subscription {
   /// False when the user is on the environment's default free plan.
   bool active = false;
 
+  /// The holding's id: one per plan or product held.
+  std::string id;
   std::string plan_key;
   std::string plan_name;
   /// "trialing", "active" or "past_due".
   std::string status;
+
+  /// When this holding began (ISO 8601): the plan or product bought, granted or
+  /// redeemed. A renewal keeps the same holding, so it is not moved by one.
+  std::string started_at;
+  /// When a trial ends (ISO 8601), while `status` is "trialing"; empty otherwise.
+  std::string trial_end;
+  /// When a renewal first failed (ISO 8601), while `status` is "past_due"; empty
+  /// otherwise.
+  std::string past_due_since;
 
   /// "day", "week", "month", "year" or "lifetime".
   std::string interval_unit;
@@ -2095,6 +2171,24 @@ class Client {
   /// retired: download again), "plan_required", "device_limit_reached", or status 401 (sign in
   /// again). No session is needed or held.
   virtual Result<BuildConfirmation> ConfirmBuild(const std::string& access_token) = 0;
+
+  /// The signed-in user: email, username, profile picture. Fails with `kNotSignedIn` when nobody is.
+  ///
+  /// One request each call, so read it when a screen opens rather than every frame. The picture's
+  /// URL changes when it is replaced (`ChangeAvatar`), so do not keep an old one.
+  virtual Result<User> GetUser() = 0;
+
+  /// The signed-in user's own Better Profile: display name, bio, status, pronouns, banner, theme,
+  /// badges. Fails with `kNotSignedIn` when nobody is, and with `kApi` 404 when the environment has
+  /// Better Profiles off.
+  ///
+  /// Fields the merchant hides, or keeps for plans this user does not hold, come back empty.
+  virtual Result<Profile> GetProfile() = 0;
+
+  /// Another user's public Better Profile, by their `user_…` id: no sign-in needed. A private profile
+  /// comes back with `is_private` and only the id, username and picture. A user who does not exist,
+  /// or Better Profiles off, is `kApi` 404.
+  virtual Result<Profile> GetProfile(const std::string& user_id) = 0;
 
   /// Change the signed-in account's email address.
   ///
