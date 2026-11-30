@@ -65,7 +65,7 @@ cmake --install build --prefix /opt/grantry
 ```
 
 ```cmake
-find_package(grantry 0.6 CONFIG REQUIRED)   # -DCMAKE_PREFIX_PATH=/opt/grantry
+find_package(grantry 0.7 CONFIG REQUIRED)   # -DCMAKE_PREFIX_PATH=/opt/grantry
 target_link_libraries(your_app PRIVATE grantry::grantry)
 ```
 
@@ -358,6 +358,24 @@ if (held.ok()) {
 
 Use it to show access, never to grant it: the signed `plan_keys()` on the
 identity is the gate. `GetSubscription` (singular) is only the first entry.
+
+### Selling from the application
+
+`CreateCheckout` makes a hosted checkout for the signed-in user, and `OpenUrl`
+opens it in the browser. A variant is a price: pick it from `GetPlans()`.
+
+```cpp
+grantry::CheckoutOptions checkout;
+checkout.price_ids = {"price_..."};   // or plan_ids, for a plan with one price
+checkout.coupon_code = "LAUNCH20";    // optional
+auto created = client->CreateCheckout(checkout);
+if (created.ok()) client->OpenUrl(created->url);
+```
+
+The browser does not need to be signed in: the checkout is bound to this user
+when it is made, so what they buy lands on their account. `WatchPlans` calls
+back when the plan changes; `GetSubscriptions` then has the new product. The
+URL is the buyer's own link to pay as them, so open it and never log it.
 
 ### Hearing about a plan change
 

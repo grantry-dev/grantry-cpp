@@ -4108,6 +4108,38 @@ void TestBuildChallenge() {
   CHECK(!grantry::internal::ReadApplicationSlice(std::int64_t(1) << 40, 16, refused));
 }
 
+/*
+ * CreateCheckout's body is joined from Json::Serialize's pieces: every string must come out escaped
+ * and the whole must parse, with the items, the flag and the metadata where the API reads them.
+ */
+void TestCheckoutBody() {
+  grantry::CheckoutOptions options;
+  options.price_ids = {"price_\"one"};
+  options.plan_ids = {"plan_two"};
+  options.coupon_code = "SAVE\\20";
+  options.purchase_as_key = true;
+  options.metadata["order"] = "line\nbreak";
+
+  Json body;
+  CHECK(Json::Parse(grantry::internal::CheckoutRequestBody(options), body));
+  const Json* items = body.Find("items");
+  CHECK(items != nullptr && items->is_array() && items->array.size() == 2);
+  CHECK(items->array[0].GetString("priceId").value_or("") == "price_\"one");
+  CHECK(items->array[1].GetString("planId").value_or("") == "plan_two");
+  CHECK(body.GetString("couponCode").value_or("") == "SAVE\\20");
+  CHECK(body.GetBool("purchaseAsKey"));
+  const Json* metadata = body.Find("metadata");
+  CHECK(metadata != nullptr && metadata->GetString("order").value_or("") == "line\nbreak");
+
+  grantry::CheckoutOptions bare;
+  bare.price_ids = {"price_1"};
+  Json minimal;
+  CHECK(Json::Parse(grantry::internal::CheckoutRequestBody(bare), minimal));
+  CHECK(minimal.Find("items") != nullptr && minimal.Find("items")->array.size() == 1);
+  CHECK(!minimal.GetString("couponCode").has_value());
+  CHECK(minimal.Find("metadata") == nullptr);
+}
+
 int main() {
 #ifndef _WIN32
   // The fake servers here write to clients that hang up on purpose — the body
@@ -4125,6 +4157,7 @@ int main() {
   TestBuiltInPinsAreTheirRoots();
   TestLivePinning();
   TestJson();
+  TestCheckoutBody();
   TestPasswordUpdate();
   TestBackupCodeView();
   TestVerification();

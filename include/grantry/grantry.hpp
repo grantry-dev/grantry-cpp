@@ -627,6 +627,37 @@ struct Profile {
   std::vector<ProfileBadge> badges;
 };
 
+/// What to sell in a checkout (`CreateCheckout`).
+struct CheckoutOptions {
+  /// The prices to sell: a variant is a price, from `GetPlans()`'s `prices`. One price that renews
+  /// where the application sells subscriptions; one to twenty one-time products where it sells those.
+  std::vector<std::string> price_ids;
+  /// Plans to sell by plan id instead, each with exactly one price. Either list, or both.
+  std::vector<std::string> plan_ids;
+  /// A discount code, for a checkout of one item. Optional.
+  std::string coupon_code;
+  /// Where "Return to …" goes once paid, and where Cancel goes: on an origin the environment
+  /// allows. Optional; with no cancel URL the page offers no Cancel.
+  std::string success_url;
+  std::string cancel_url;
+  /// Buy the one item as a license key for somebody else, where the application sells keys.
+  bool purchase_as_key = false;
+  /// Up to 20 keys of your own, returned on the checkout and sent in webhooks.
+  std::map<std::string, std::string> metadata;
+};
+
+/// A checkout `CreateCheckout` made: open `url` in the browser.
+///
+/// ⚠️ THE URL IS THE BUYER'S, AND IT CARRIES THE SECRET. Whoever opens it pays as the account that
+/// made it, which is what lets a browser that is not signed in buy for this user. Open it, never
+/// log or send it anywhere else.
+struct Checkout {
+  std::string id;
+  std::string url;
+  /// When the link stops working (ISO 8601), a day after it was made.
+  std::string expires_at;
+};
+
 /// What `ConfirmBuild` answers when this program may run for the token's person.
 struct BuildConfirmation {
   /// The person the token names (`user_…`), the same as `VerifyAccessToken`'s.
@@ -2189,6 +2220,24 @@ class Client {
   /// comes back with `is_private` and only the id, username and picture. A user who does not exist,
   /// or Better Profiles off, is `kApi` 404.
   virtual Result<Profile> GetProfile(const std::string& user_id) = 0;
+
+  /// Make a hosted checkout for the signed-in user: the page Grantry serves for this application, with
+  /// its theme, discount codes, upsells and payment methods. Open `url` with `OpenUrl`.
+  ///
+  /// ⚠️ THE BROWSER NEED NOT BE SIGNED IN. The checkout is bound to this session's user when it is
+  /// made, so what they buy lands on their account whoever opens the link. Hear about it with
+  /// `WatchPlans` (it calls back when the plan changes), then `GetSubscriptions` for the dates.
+  ///
+  /// Fails with `kNotSignedIn` when nobody is, and `kApi` with the server's reason otherwise (a price
+  /// that is not for sale, a code that does not apply, a return URL on an origin not allowed).
+  virtual Result<Checkout> CreateCheckout(const CheckoutOptions& options) = 0;
+
+  /// Open an address in the system's browser: ShellExecute on Windows, `open` on macOS, `xdg-open`
+  /// elsewhere. For a checkout's `url`.
+  ///
+  /// ⚠️ HTTPS ONLY (http on a local development host). The shell opens whatever a scheme is
+  /// registered for, so a `file:` or `ms-settings:` address is refused rather than launched.
+  virtual Status OpenUrl(const std::string& url) = 0;
 
   /// Change the signed-in account's email address.
   ///

@@ -41,6 +41,34 @@ std::string AnchorOrFallback(const std::string& machine_anchor, SessionStore& st
          std::to_string(reinterpret_cast<std::uintptr_t>(&store));
 }
 
+/// `POST /v1/client/billing/checkout-sessions`'s body, for `CreateCheckout` and its test.
+std::string CheckoutRequestBody(const CheckoutOptions& options) {
+  /*
+   * The body is built from Json::Serialize's pieces, which escape every string: the items are
+   * objects of one string each, the metadata a flat object, and the rest the top-level strings.
+   * Only the two literal keys "items" and "metadata" are joined by hand.
+   */
+  std::string items;
+  for (const std::string& price : options.price_ids) {
+    items += (items.empty() ? "" : ",") + Json::Serialize({{"priceId", price}});
+  }
+  for (const std::string& plan : options.plan_ids) {
+    items += (items.empty() ? "" : ",") + Json::Serialize({{"planId", plan}});
+  }
+  std::map<std::string, std::string> fields;
+  if (!options.coupon_code.empty()) fields["couponCode"] = options.coupon_code;
+  if (!options.success_url.empty()) fields["successUrl"] = options.success_url;
+  if (!options.cancel_url.empty()) fields["cancelUrl"] = options.cancel_url;
+  std::map<std::string, bool> flags;
+  if (options.purchase_as_key) flags["purchaseAsKey"] = true;
+  std::string body = Json::Serialize(fields, flags);
+  body.pop_back();  // the closing brace
+  body += std::string(body.size() > 1 ? "," : "") + "\"items\":[" + items + "]";
+  if (!options.metadata.empty()) body += ",\"metadata\":" + Json::Serialize(options.metadata);
+  body += "}";
+  return body;
+}
+
 }  // namespace internal
 
 namespace {
@@ -1978,6 +2006,56 @@ class ClientImpl : public Client, public std::enable_shared_from_this<ClientImpl
     return ReadProfile("/v1/client/profiles/" + PercentEncode(user_id));
   }
 
+  Result<Checkout> CreateCheckout(const CheckoutOptions& options) override {
+    Result<Checkout> result;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!session_.has_value()) {
+        result.error = MakeError(ErrorKind::kNotSignedIn, "Sign in before starting a checkout.");
+        return result;
+      }
+    }
+    if (options.price_ids.empty() && options.plan_ids.empty()) {
+      result.error = MakeError(ErrorKind::kInvalidArgument, "Name at least one price or plan to sell.");
+      return result;
+    }
+
+    const std::string body = internal::CheckoutRequestBody(options);
+
+    internal::HttpResponse response;
+    result.error = Send("POST", "/v1/client/billing/checkout-sessions", body, response);
+    if (result.error) return result;
+
+    internal::Json document;
+    if (!internal::Json::Parse(response.body, document)) {
+      result.error = MakeError(ErrorKind::kApi, "The checkout response was not JSON.");
+      return result;
+    }
+    Checkout checkout;
+    checkout.id = document.GetString("id").value_or(std::string());
+    checkout.url = document.GetString("url").value_or(std::string());
+    checkout.expires_at = document.GetString("expiresAt").value_or(std::string());
+    if (checkout.url.empty()) {
+      result.error = MakeError(ErrorKind::kApi, "The checkout came back without a link to open.");
+      return result;
+    }
+    result.value = std::move(checkout);
+    return result;
+  }
+
+  Status OpenUrl(const std::string& url) override {
+    Status status;
+    if (!internal::SignInUrlOpenable(url)) {
+      status.error = MakeError(ErrorKind::kInvalidArgument,
+                               "Only https addresses are opened (http on a local development host).");
+      return status;
+    }
+    if (!internal::OpenSystemBrowser(url)) {
+      status.error = MakeError(ErrorKind::kTransport, "The browser could not be opened.");
+    }
+    return status;
+  }
+
   /// One profile, own or public: the two answer in the same field names.
   Result<Profile> ReadProfile(const std::string& path) {
     Result<Profile> result;
@@ -3621,7 +3699,7 @@ Result<std::shared_ptr<Client>> Client::Create(Options options) {
  * sources without the CMake file; keep it equal to that line.
  */
 #ifndef GRANTRY_VERSION
-#define GRANTRY_VERSION "0.6.0"
+#define GRANTRY_VERSION "0.7.0"
 #endif
 
 const char* Version() { return GRANTRY_VERSION; }

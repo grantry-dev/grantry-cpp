@@ -493,6 +493,9 @@ std::string NotThisSignInPage();
 /// Open `url` in the system's default browser. False when it could not be.
 bool OpenSystemBrowser(const std::string& url);
 
+/// The JSON body of a checkout session: every string escaped by Json::Serialize.
+std::string CheckoutRequestBody(const CheckoutOptions& options);
+
 /// Where a redirect sign-in comes back: a socket on 127.0.0.1, on a port the
 /// operating system chose, answering one sign-in (RFC 8252 §7.3). See
 /// loopback.cpp for the rules.
