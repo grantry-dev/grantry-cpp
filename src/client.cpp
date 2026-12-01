@@ -1904,9 +1904,19 @@ class ClientImpl : public Client, public std::enable_shared_from_this<ClientImpl
   }
 
   Result<AppInfo> GetApp(const std::string& app_id) override {
+    return ReadApp("/v1/client/apps/" + PercentEncode(app_id), app_id);
+  }
+
+  /*
+   * Native V2: the application this program is a build of. The API finds it by the hash every
+   * request carries, so the program need not know its own id.
+   */
+  Result<AppInfo> GetCurrentApp() override { return ReadApp("/v1/client/apps/current", std::string()); }
+
+  Result<AppInfo> ReadApp(const std::string& path, const std::string& app_id) {
     Result<AppInfo> result;
     internal::HttpResponse response;
-    result.error = Send("GET", "/v1/client/apps/" + PercentEncode(app_id), std::string(), response);
+    result.error = Send("GET", path, std::string(), response);
     if (result.error) return result;
 
     internal::Json document;
@@ -1922,6 +1932,12 @@ class ClientImpl : public Client, public std::enable_shared_from_this<ClientImpl
     app.unique_builds = document.GetBool("uniqueBuilds");
     app.sign_in_required = document.GetBool("signInRequired");
     app.plan_required = document.GetBool("planRequired");
+    // Null for a caller that is no build of this application; an older API sends none of these.
+    app.current_version = document.GetInt("currentVersion");
+    app.latest_version = document.GetInt("latestVersion").value_or(app.version);
+    app.update_available = document.GetBool("updateAvailable");
+    app.update_required = document.GetBool("updateRequired");
+    app.maintenance = document.GetBool("maintenance");
     result.value = std::move(app);
     return result;
   }
@@ -3699,7 +3715,7 @@ Result<std::shared_ptr<Client>> Client::Create(Options options) {
  * sources without the CMake file; keep it equal to that line.
  */
 #ifndef GRANTRY_VERSION
-#define GRANTRY_VERSION "0.7.0"
+#define GRANTRY_VERSION "0.8.0"
 #endif
 
 const char* Version() { return GRANTRY_VERSION; }

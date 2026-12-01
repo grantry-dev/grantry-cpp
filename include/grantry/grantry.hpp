@@ -549,8 +549,9 @@ struct AppInfo {
   /// `napp_…`: what `DownloadApp` and `GetApp` take.
   std::string id;
   std::string name;
-  /// Counts uploads. A launcher that keeps a downloaded copy downloads again when this moves past
-  /// the one it kept: a new upload stops every older build at once.
+  /// Counts uploads: the newest, which a download serves. A launcher that keeps a downloaded copy
+  /// downloads again when this moves past the one it kept. An upload may leave older versions
+  /// running (the merchant's choice), so a kept copy is not necessarily dead when this moves.
   std::int64_t version = 0;
   /// The uploaded file's name. ⚠️ The merchant's text: never a path as it stands.
   std::string file_name;
@@ -560,6 +561,19 @@ struct AppInfo {
   bool sign_in_required = false;
   /// A download would answer 403 for this caller: the application's plan lock.
   bool plan_required = false;
+  /// The version THIS program is, when it is a build of this application; empty when it is not.
+  /// A launcher asking about its worker learns only `latest_version`: it compares its kept copy.
+  std::optional<std::int64_t> current_version;
+  /// The newest upload, which a download serves: the same number as `version`.
+  std::int64_t latest_version = 0;
+  /// A newer version is out and this one still runs: offer the download, do not force it.
+  bool update_available = false;
+  /// This build no longer runs (revoked, or retired by an upload): it must download again. Its
+  /// sign-in is refused with `application_unrecognised` meanwhile.
+  bool update_required = false;
+  /// The application is switched off for maintenance: nobody signs in with any build of it until
+  /// it is back on, and sign-in answers `ErrorKind::kMaintenance`. Show a wait screen.
+  bool maintenance = false;
 };
 
 /// The signed-in user, as `GetUser` reads them: what an account screen or a header shows.
@@ -2182,7 +2196,18 @@ class Client {
   /// For a launcher that keeps the worker it downloaded: ask on start, and download again only
   /// when `version` has moved past the copy kept. Every download makes a new build, so
   /// downloading on every start fills the application's Builds list for nothing.
+  ///
+  /// When this program is itself a build of `app_id`, `current_version`, `update_available` and
+  /// `update_required` say where it stands; `GetCurrentApp` asks the same without the id.
   virtual Result<AppInfo> GetApp(const std::string& app_id) = 0;
+
+  /// Describe the application THIS program is a build of, found by the hash it sends with every
+  /// request: no id to know. `current_version` is this program's version and `latest_version`
+  /// the newest, so a program can offer an update (`update_available`), insist on one
+  /// (`update_required`), or show a wait screen (`maintenance`) before anybody signs in.
+  ///
+  /// Fails with `kApi`, status 404, when this program is no build of any Native V2 application.
+  virtual Result<AppInfo> GetCurrentApp() = 0;
 
   /// Confirm that THIS program may run for the person `access_token` names (Native V2).
   ///

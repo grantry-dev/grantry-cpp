@@ -3914,6 +3914,102 @@ void TestTransportProbeRetries() {
   CHECK(jwks_asked.load() == 2);
 }
 
+/*
+ * Native V2 versions and maintenance (0437): GetApp and GetCurrentApp read where this program stands
+ * against the newest upload. The owner, 1 December 2026: "CPP should be able to like readapp, which
+ * would return current version, latest version." GetCurrentApp asks by the program's own hash, so it
+ * must reach its own route and carry that hash; an older API that sends none of the new fields leaves
+ * them empty rather than failing.
+ */
+void TestAppVersions() {
+  Section("app versions");
+
+  CannedHttpServer server([&](const CannedHttpServer::Received& request) {
+    CannedHttpServer::Reply reply;
+    if (request.path == "/v1/client/apps/current") {
+      reply.body =
+          "{\"id\":\"napp_loader\",\"name\":\"Loader\",\"version\":2,\"fileName\":\"loader.exe\","
+          "\"uniqueBuilds\":false,\"signInRequired\":false,\"planRequired\":false,"
+          "\"currentVersion\":1,\"latestVersion\":2,\"updateAvailable\":true,\"updateRequired\":false,"
+          "\"maintenance\":true}";
+      return reply;
+    }
+    if (request.path == "/v1/client/apps/napp_worker") {
+      reply.body =
+          "{\"id\":\"napp_worker\",\"name\":\"Worker\",\"version\":5,\"fileName\":\"worker.exe\","
+          "\"uniqueBuilds\":true,\"signInRequired\":true,\"planRequired\":false,"
+          "\"currentVersion\":null,\"latestVersion\":5,\"updateAvailable\":false,\"updateRequired\":false,"
+          "\"maintenance\":false}";
+      return reply;
+    }
+    if (request.path == "/v1/client/apps/napp_old") {
+      // An API from before 0437: none of the new fields.
+      reply.body = "{\"id\":\"napp_old\",\"name\":\"Old\",\"version\":3,\"fileName\":\"old.exe\"}";
+      return reply;
+    }
+    reply.status = 404;
+    reply.body = "{\"error\":{\"code\":\"not_found\",\"message\":\"Application not found.\"}}";
+    return reply;
+  });
+  CHECK(server.ok());
+  if (!server.ok()) return;
+
+  grantry::Options options;
+  options.publishable_key = "pk_test_abcdefghijklmnop";
+  options.environment_id = kEnvironment;
+  options.api_base_url = server.url();
+  options.allow_insecure_loopback = true;
+  options.connect_on_start = false;
+  options.session_store = grantry::MakeInMemorySessionStore();
+  Result<std::shared_ptr<grantry::Client>> created = grantry::Client::Create(options);
+  CHECK(created.ok());
+  if (!created.ok()) return;
+  std::shared_ptr<grantry::Client> client = *created.value;
+
+  Result<grantry::AppInfo> self = client->GetCurrentApp();
+  CHECK(self.ok());
+  if (self.ok()) {
+    CHECK(self.value->id == "napp_loader");
+    CHECK(self.value->current_version.has_value() && *self.value->current_version == 1);
+    CHECK(self.value->latest_version == 2);
+    CHECK(self.value->update_available);
+    CHECK(!self.value->update_required);
+    CHECK(self.value->maintenance);
+  }
+  bool asked_current = false;
+  bool carried_hash = false;
+  for (const auto& request : server.received()) {
+    if (request.path != "/v1/client/apps/current") continue;
+    asked_current = true;
+    // The route finds the application by this header: without it there is nothing to find.
+    carried_hash = request.headers.count("x-grantry-app-hash") == 1;
+  }
+  CHECK(asked_current);
+  CHECK(carried_hash);
+
+  Result<grantry::AppInfo> worker = client->GetApp("napp_worker");
+  CHECK(worker.ok());
+  if (worker.ok()) {
+    // A launcher asking about its worker is no build of it: no current version, only the newest.
+    CHECK(!worker.value->current_version.has_value());
+    CHECK(worker.value->latest_version == 5);
+    CHECK(!worker.value->update_available);
+    CHECK(!worker.value->maintenance);
+  }
+
+  Result<grantry::AppInfo> old = client->GetApp("napp_old");
+  CHECK(old.ok());
+  if (old.ok()) {
+    CHECK(!old.value->current_version.has_value());
+    CHECK(old.value->latest_version == 3);
+    CHECK(!old.value->update_available && !old.value->update_required && !old.value->maintenance);
+  }
+
+  Result<grantry::AppInfo> missing = client->GetApp("napp_missing");
+  CHECK(!missing.ok());
+  CHECK(missing.error.status == 404);
+}
+
 /// Remove a folder by its UTF-8 name, as the store's own code names it.
 void RemoveFolder(const std::string& utf8) {
 #ifdef _WIN32
@@ -4182,6 +4278,7 @@ int main() {
   TestDeviceFallback();
   TestJwksAcrossThreads();
   TestTransportProbeRetries();
+  TestAppVersions();
   TestFileStoreUnicodeFolder();
   TestWatchPlansCallbackThrows();
   TestTruncatedBody();
