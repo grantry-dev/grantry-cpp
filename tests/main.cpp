@@ -3753,6 +3753,55 @@ void TestBodyCeiling() {
   CHECK(read.body.size() == large.size());
 }
 
+void TestDeviceSignals() {
+  Section("device signals");
+  using grantry::internal::DeviceSignalsHeader;
+  using grantry::internal::IsUsableSerial;
+  using grantry::internal::MachineSignals;
+
+  // A board's placeholders are no serial, so they never relate two machines.
+  CHECK(IsUsableSerial("PF3ABCD1"));
+  CHECK(IsUsableSerial("4C4C4544-0042-3510-8051-B4C04F4E4D32"));
+  CHECK(!IsUsableSerial(""));
+  CHECK(!IsUsableSerial("   "));
+  CHECK(!IsUsableSerial("To be filled by O.E.M."));
+  CHECK(!IsUsableSerial("Default string"));
+  CHECK(!IsUsableSerial("System Serial Number"));
+  CHECK(!IsUsableSerial("00000000"));
+  CHECK(!IsUsableSerial("FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF"));
+  CHECK(!IsUsableSerial("00000000-0000-0000-0000-000000000000"));
+  CHECK(!IsUsableSerial("03000200-0400-0500-0006-000700080009"));
+  CHECK(!IsUsableSerial("abc"));
+
+  // Nothing to say is no header.
+  CHECK(DeviceSignalsHeader(MachineSignals(), "env_1").empty());
+
+  MachineSignals signals;
+  signals.tpm = std::string("\x01\x02\x03", 3);
+  signals.disk_serial = "S4EWNX0R123456";
+  signals.os_name = "Windows 11 Pro";
+  signals.os_version = "24H2";
+  signals.os_build = "26100.2314";
+  signals.installed_at = 1712345678;
+  const std::string header = DeviceSignalsHeader(signals, "env_1");
+
+  // ⚠️ NEVER THE VALUE ITSELF: the serial is hashed with its name and the environment.
+  CHECK(header.find("S4EWNX0R123456") == std::string::npos);
+  const std::string separator(1, static_cast<char>(0x1f));
+  CHECK(header.find("disk=" + Base64UrlEncode(Sha256("S4EWNX0R123456" + separator + "disk" + separator + "env_1"))) !=
+        std::string::npos);
+  // Another environment is another hash: one merchant cannot match another's machines.
+  CHECK(DeviceSignalsHeader(signals, "env_2") != header);
+  // Words travel as words, percent-encoded; absent fields are left out.
+  CHECK(header.find("os=Windows%2011%20Pro") != std::string::npos);
+  CHECK(header.find("ver=24H2") != std::string::npos);
+  CHECK(header.find("build=26100.2314") != std::string::npos);
+  CHECK(header.find("install=1712345678") != std::string::npos);
+  CHECK(header.find("tpm=") == 0);
+  CHECK(header.find("board=") == std::string::npos);
+  CHECK(header.find("user=") == std::string::npos);
+}
+
 void TestDeviceFallback() {
   Section("device fallback");
   using grantry::internal::AnchorOrFallback;
@@ -4276,6 +4325,7 @@ int main() {
   TestSignUpAcceptedLegal();
   TestBodyCeiling();
   TestDeviceFallback();
+  TestDeviceSignals();
   TestJwksAcrossThreads();
   TestTransportProbeRetries();
   TestAppVersions();

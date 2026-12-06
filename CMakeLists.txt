@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(grantry
-    VERSION 0.8.0
+    VERSION 0.9.0
     DESCRIPTION "Identity, access and entitlements for native C++ applications"
     HOMEPAGE_URL "https://grantry.dev"
     LANGUAGES CXX)
@@ -74,9 +74,9 @@ target_include_directories(grantry
 if(WIN32)
     # ws2_32 for the one socket the library opens itself: the loopback listener a
     # redirect sign-in comes back to (src/loopback.cpp). WinHTTP is still the
-    # transport for everything else. advapi32 for the machine SID: the sources
-    # name it with #pragma comment, which MinGW ignores.
-    target_link_libraries(grantry PUBLIC winhttp bcrypt crypt32 shell32 ole32 ws2_32 advapi32)
+    # transport for everything else. advapi32 for the machine SID and ncrypt for
+    # the TPM: the sources name them with #pragma comment, which MinGW ignores.
+    target_link_libraries(grantry PUBLIC winhttp bcrypt crypt32 shell32 ole32 ws2_32 advapi32 ncrypt)
     # Suppress the CRT's "use the _s variants" noise. The uses here are bounded
     # and checked; rewriting them to Microsoft-only functions would break the
     # POSIX build for no safety gain.
@@ -153,7 +153,7 @@ endif()
 #
 # find_package(grantry CONFIG) support:
 #
-#   find_package(grantry 0.8 CONFIG REQUIRED)
+#   find_package(grantry 0.9 CONFIG REQUIRED)
 #   target_link_libraries(your_app PRIVATE grantry::grantry)
 #
 # ⚠️ SameMinorVersion WHILE THE MAJOR IS ZERO. Before 1.0 a minor release may

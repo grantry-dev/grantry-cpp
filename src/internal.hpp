@@ -326,6 +326,42 @@ std::string AnchorOrFallback(const std::string& machine_anchor, SessionStore& st
 /// `windows`, `macos`, `linux` or `other`.
 const char* PlatformName();
 
+/// What the machine says about itself beyond its anchor (migration 0441), raw.
+///
+/// ⚠️ THE HARDWARE VALUES NEVER LEAVE THE MACHINE AS THEY ARE. `DeviceSignalsHeader` hashes each with
+/// its own name and the environment id, as the anchor is hashed, before anything is sent; only the
+/// system's name, version, build and install time travel as words. A field is empty where the machine
+/// offers nothing, or only a vendor's placeholder ("To be filled by O.E.M."): a TPM that is switched
+/// off is simply not reported, and the server keeps what it had.
+///
+/// Only the machine SID decides which device this is. The server may recognise a reinstall by the TPM
+/// where the merchant turned that on; the serials only feed the device's page and related devices.
+struct MachineSignals {
+  std::string tpm;            ///< The TPM endorsement key's public blob.
+  std::string system_serial;  ///< SMBIOS type 1 serial number.
+  std::string system_uuid;    ///< SMBIOS type 1 UUID, formatted.
+  std::string board_serial;   ///< SMBIOS type 2 (baseboard) serial number.
+  std::string disk_serial;    ///< The serial of the disk the system runs from.
+  std::string username;       ///< The signed-in user's account name.
+  std::string os_name;        ///< "Windows 11 Pro".
+  std::string os_version;     ///< "24H2".
+  std::string os_build;       ///< "26100.2314".
+  std::int64_t installed_at = 0;  ///< When the system was installed, unix seconds; 0 when unknown.
+};
+
+/// Read them. Slow on Windows (the TPM answers in tens to hundreds of milliseconds), so the client
+/// reads them once, on its first request, never at construction.
+MachineSignals ReadMachineSignals();
+
+/// Whether a firmware or disk string is a serial, rather than empty, a run of one character or one of
+/// the placeholders boards ship with. Only usable ones are sent.
+bool IsUsableSerial(const std::string& value);
+
+/// `X-Grantry-Device-Signals`: `tpm=…&sys_serial=…&board=…&disk=…&user=…&os=…&ver=…&build=…&install=…`,
+/// each hardware value as base64url SHA-256 of `value 0x1f name 0x1f environment_id`. Empty when
+/// there is nothing to say.
+std::string DeviceSignalsHeader(const MachineSignals& signals, const std::string& environment_id);
+
 // ---------------------------------------------------------------------------
 // Verification
 // ---------------------------------------------------------------------------

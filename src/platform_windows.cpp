@@ -30,6 +30,8 @@
 #include <objbase.h>
 #include <sddl.h>
 #include <ntsecapi.h>
+#include <ncrypt.h>
+#include <winioctl.h>
 // clang-format on
 
 #include <algorithm>
@@ -41,6 +43,8 @@
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "advapi32.lib")
+// The TPM's endorsement key, through the Platform Crypto Provider (migration 0441).
+#pragma comment(lib, "ncrypt.lib")
 // `SHGetKnownFolderPath` hands back memory that only `CoTaskMemFree` can
 // release, and that lives in ole32 rather than shell32. Named explicitly
 // because CMake's default MSVC library list happens to include it — so leaving
@@ -781,6 +785,236 @@ std::string ReadMachineAnchor() {
   }
   LsaFreeMemory(buffer);
   return result;
+}
+
+// ---------------------------------------------------------------------------
+// Machine signals (migration 0441)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// The TPM's endorsement key, public half, as the Platform Crypto Provider hands it over.
+///
+/// ⚠️ THE ENDORSEMENT KEY, BECAUSE IT SURVIVES WHAT A REINSTALL DOES. It is derived from a seed burned
+/// into the TPM, so a new Windows, a cleared TPM owner and a new disk all leave it as it was: exactly
+/// the machine the SID forgot. Read without elevation; empty where there is no TPM, it is switched
+/// off in firmware, or the provider refuses, and then nothing is sent (the owner: "if not found just
+/// do not save the TPM").
+std::string ReadTpmEndorsementKey() {
+  NCRYPT_PROV_HANDLE provider = 0;
+  if (NCryptOpenStorageProvider(&provider, L"Microsoft Platform Crypto Provider", 0) != ERROR_SUCCESS) {
+    return std::string();
+  }
+  std::string key;
+  DWORD size = 0;
+  if (NCryptGetProperty(provider, L"PCP_EKPUB", nullptr, 0, &size, 0) == ERROR_SUCCESS && size > 0 &&
+      size <= 64 * 1024) {
+    std::string buffer(size, '\0');
+    if (NCryptGetProperty(provider, L"PCP_EKPUB", reinterpret_cast<PBYTE>(&buffer[0]), size, &size, 0) ==
+        ERROR_SUCCESS) {
+      buffer.resize(size);
+      key = buffer;
+    }
+  }
+  NCryptFreeObject(provider);
+  return key;
+}
+
+/// One string of an SMBIOS structure, by its 1-based index; empty for 0 or past the end.
+std::string SmbiosString(const BYTE* strings, const BYTE* end, BYTE index) {
+  if (index == 0) return std::string();
+  const BYTE* cursor = strings;
+  for (BYTE i = 1; cursor < end && *cursor != 0; ++i) {
+    const BYTE* stop = cursor;
+    while (stop < end && *stop != 0) ++stop;
+    if (i == index) return std::string(reinterpret_cast<const char*>(cursor), stop - cursor);
+    cursor = stop + 1;
+  }
+  return std::string();
+}
+
+/// The firmware's own serials: the system's (type 1) serial and UUID, and the baseboard's (type 2).
+void ReadSmbios(MachineSignals& signals) {
+  UINT size = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);
+  if (size < 8 || size > 1024 * 1024) return;
+  std::vector<BYTE> table(size);
+  if (GetSystemFirmwareTable('RSMB', 0, table.data(), size) != size) return;
+
+  // RawSMBIOSData: calling method, major, minor, DMI revision, then the table's length and the table.
+  const BYTE major = table[1];
+  const BYTE minor = table[2];
+  DWORD length = 0;
+  std::memcpy(&length, &table[4], sizeof(length));
+  const BYTE* data = table.data() + 8;
+  const BYTE* end = data + (std::min)(static_cast<std::size_t>(length), table.size() - 8);
+
+  const BYTE* cursor = data;
+  while (cursor + 4 <= end) {
+    const BYTE type = cursor[0];
+    const BYTE formatted = cursor[1];
+    if (formatted < 4 || cursor + formatted > end) break;
+    const BYTE* strings = cursor + formatted;
+
+    if (type == 1 && formatted > 0x07 && signals.system_serial.empty()) {
+      signals.system_serial = SmbiosString(strings, end, cursor[0x07]);
+    }
+    if (type == 1 && formatted >= 0x18 && signals.system_uuid.empty()) {
+      const BYTE* u = cursor + 0x08;
+      /*
+       * SMBIOS 2.6 and later store the first three fields little-endian, as Windows prints them; earlier
+       * ones did not say. Only consistency matters here — the value is hashed — and the placeholder check
+       * below reads the usual form.
+       */
+      const bool little = major > 2 || (major == 2 && minor >= 6);
+      const int order[16] = {3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
+      char text[37];
+      int written = 0;
+      for (int i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) text[written++] = '-';
+        std::snprintf(text + written, 3, "%02X", u[little ? order[i] : i]);
+        written += 2;
+      }
+      text[written] = '\0';
+      signals.system_uuid = text;
+    }
+    if (type == 2 && formatted > 0x07 && signals.board_serial.empty()) {
+      signals.board_serial = SmbiosString(strings, end, cursor[0x07]);
+    }
+    if (type == 127) break;
+
+    // Past the strings: they end at the first double NUL.
+    const BYTE* next = strings;
+    while (next + 1 < end && !(next[0] == 0 && next[1] == 0)) ++next;
+    cursor = next + 2;
+  }
+}
+
+/// The serial of the physical disk Windows runs from, as the drive reports it.
+std::string ReadSystemDiskSerial() {
+  wchar_t system[MAX_PATH];
+  UINT written = GetSystemDirectoryW(system, MAX_PATH);
+  if (written < 2 || written >= MAX_PATH || system[1] != L':') return std::string();
+  const std::wstring volume = std::wstring(L"\\\\.\\") + system[0] + L":";
+
+  // ⚠️ NO ACCESS RIGHTS ASKED: both queries below need none, and asking for any would need elevation.
+  HANDLE handle = CreateFileW(volume.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return std::string();
+  std::vector<BYTE> extents(sizeof(VOLUME_DISK_EXTENTS) + 8 * sizeof(DISK_EXTENT));
+  DWORD returned = 0;
+  BOOL ok = DeviceIoControl(handle, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0, extents.data(),
+                            static_cast<DWORD>(extents.size()), &returned, nullptr);
+  CloseHandle(handle);
+  if (!ok || returned < sizeof(VOLUME_DISK_EXTENTS)) return std::string();
+  const auto* volumeExtents = reinterpret_cast<const VOLUME_DISK_EXTENTS*>(extents.data());
+  if (volumeExtents->NumberOfDiskExtents < 1) return std::string();
+
+  const std::wstring disk = L"\\\\.\\PhysicalDrive" + std::to_wstring(volumeExtents->Extents[0].DiskNumber);
+  handle = CreateFileW(disk.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return std::string();
+  STORAGE_PROPERTY_QUERY query;
+  ZeroMemory(&query, sizeof(query));
+  query.PropertyId = StorageDeviceProperty;
+  query.QueryType = PropertyStandardQuery;
+  std::vector<BYTE> descriptor(4096);
+  returned = 0;
+  ok = DeviceIoControl(handle, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query), descriptor.data(),
+                       static_cast<DWORD>(descriptor.size()), &returned, nullptr);
+  CloseHandle(handle);
+  if (!ok || returned < sizeof(STORAGE_DEVICE_DESCRIPTOR)) return std::string();
+  const auto* device = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(descriptor.data());
+  if (device->SerialNumberOffset == 0 || device->SerialNumberOffset >= returned) return std::string();
+  const char* serial = reinterpret_cast<const char*>(descriptor.data() + device->SerialNumberOffset);
+  const char* stop = serial;
+  const char* limit = reinterpret_cast<const char*>(descriptor.data() + returned);
+  while (stop < limit && *stop != '\0') ++stop;
+  std::string value(serial, stop - serial);
+  std::size_t first = value.find_first_not_of(' ');
+  std::size_t last = value.find_last_not_of(' ');
+  return first == std::string::npos ? std::string() : value.substr(first, last - first + 1);
+}
+
+/// A value of `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`, the 64-bit view whatever this build is.
+bool ReadCurrentVersion(const wchar_t* name, DWORD expected, std::vector<BYTE>& out) {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", 0,
+                    KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) {
+    return false;
+  }
+  DWORD type = 0;
+  DWORD size = 0;
+  bool ok = RegQueryValueExW(key, name, nullptr, &type, nullptr, &size) == ERROR_SUCCESS && type == expected &&
+            size > 0 && size <= 4096;
+  if (ok) {
+    out.assign(size + sizeof(wchar_t), 0);
+    ok = RegQueryValueExW(key, name, nullptr, &type, out.data(), &size) == ERROR_SUCCESS;
+  }
+  RegCloseKey(key);
+  return ok;
+}
+
+std::string CurrentVersionText(const wchar_t* name) {
+  std::vector<BYTE> value;
+  if (!ReadCurrentVersion(name, REG_SZ, value)) return std::string();
+  return Narrow(reinterpret_cast<const wchar_t*>(value.data()));
+}
+
+DWORD CurrentVersionNumber(const wchar_t* name) {
+  std::vector<BYTE> value;
+  if (!ReadCurrentVersion(name, REG_DWORD, value) || value.size() < sizeof(DWORD)) return 0;
+  DWORD number = 0;
+  std::memcpy(&number, value.data(), sizeof(number));
+  return number;
+}
+
+/// "Windows 11 Pro", "24H2", "26100.2314" and when it was installed.
+void ReadSystem(MachineSignals& signals) {
+  /*
+   * ⚠️ `RtlGetVersion`, NOT `GetVersionEx`: the latter answers 6.2 to any program without a manifest
+   * naming Windows 10, so the build would read as Windows 8's.
+   */
+  using RtlGetVersionFn = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
+  DWORD build = 0;
+  if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+    auto get = reinterpret_cast<RtlGetVersionFn>(reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlGetVersion")));
+    RTL_OSVERSIONINFOW info;
+    ZeroMemory(&info, sizeof(info));
+    info.dwOSVersionInfoSize = sizeof(info);
+    if (get != nullptr && get(&info) == 0) build = info.dwBuildNumber;
+  }
+
+  std::string name = CurrentVersionText(L"ProductName");
+  /*
+   * ⚠️ WINDOWS 11 STILL CALLS ITSELF "Windows 10" IN THE REGISTRY. Microsoft never changed ProductName;
+   * the build number is what tells them apart, and 22000 is Windows 11's first.
+   */
+  if (build >= 22000 && name.compare(0, 10, "Windows 10") == 0) name.replace(8, 2, "11");
+  signals.os_name = name;
+  signals.os_version = CurrentVersionText(L"DisplayVersion");
+  if (signals.os_version.empty()) signals.os_version = CurrentVersionText(L"ReleaseId");
+  if (build > 0) {
+    DWORD revision = CurrentVersionNumber(L"UBR");
+    signals.os_build = std::to_string(build) + (revision > 0 ? "." + std::to_string(revision) : std::string());
+  }
+  signals.installed_at = static_cast<std::int64_t>(CurrentVersionNumber(L"InstallDate"));
+}
+
+}  // namespace
+
+MachineSignals ReadMachineSignals() {
+  MachineSignals signals;
+  signals.tpm = ReadTpmEndorsementKey();
+  ReadSmbios(signals);
+  signals.disk_serial = ReadSystemDiskSerial();
+  wchar_t user[257];
+  DWORD length = 257;
+  if (GetUserNameW(user, &length)) signals.username = Narrow(user);
+  ReadSystem(signals);
+
+  // Placeholders are dropped here, so nothing anywhere relates two machines by "Default string".
+  for (std::string* serial : {&signals.system_serial, &signals.system_uuid, &signals.board_serial, &signals.disk_serial}) {
+    if (!IsUsableSerial(*serial)) serial->clear();
+  }
+  return signals;
 }
 
 namespace {

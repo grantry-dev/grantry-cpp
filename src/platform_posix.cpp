@@ -36,6 +36,10 @@
 #include <mach-o/dyld.h>
 #endif
 #include <unistd.h>
+#include <pwd.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/stat.h>
@@ -594,6 +598,39 @@ std::string ReadMachineAnchor() {
   return std::string();
 }
 #endif
+
+/*
+ * Machine signals (migration 0441). Only the system's name and version and the user's name here: macOS
+ * and Linux keep their serials behind root or a spawned tool, and an SDK that needs either to sign a
+ * user in is not one anybody ships. The server records what it is given and asks for nothing more.
+ */
+MachineSignals ReadMachineSignals() {
+  MachineSignals signals;
+  if (const passwd* entry = getpwuid(geteuid())) {
+    if (entry->pw_name != nullptr) signals.username = entry->pw_name;
+  }
+#ifdef __APPLE__
+  signals.os_name = "macOS";
+  char version[64] = {0};
+  std::size_t size = sizeof(version) - 1;
+  if (sysctlbyname("kern.osproductversion", version, &size, nullptr, 0) == 0) signals.os_version = version;
+  char build[64] = {0};
+  size = sizeof(build) - 1;
+  if (sysctlbyname("kern.osversion", build, &size, nullptr, 0) == 0) signals.os_build = build;
+#else
+  std::ifstream release("/etc/os-release");
+  std::string line;
+  auto unquote = [](std::string value) {
+    if (value.size() >= 2 && (value.front() == '"' || value.front() == '\'')) value = value.substr(1, value.size() - 2);
+    return value;
+  };
+  while (std::getline(release, line)) {
+    if (line.rfind("NAME=", 0) == 0) signals.os_name = unquote(line.substr(5));
+    else if (line.rfind("VERSION_ID=", 0) == 0) signals.os_version = unquote(line.substr(11));
+  }
+#endif
+  return signals;
+}
 
 std::optional<std::vector<std::uint8_t>> ReadFileBytes(const std::string& path) {
   std::ifstream file(path, std::ios::binary);

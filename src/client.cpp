@@ -1,6 +1,7 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -39,6 +40,111 @@ std::string AnchorOrFallback(const std::string& machine_anchor, SessionStore& st
   return "fallback-run:" +
          std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) + ":" +
          std::to_string(reinterpret_cast<std::uintptr_t>(&store));
+}
+
+bool IsUsableSerial(const std::string& raw) {
+  std::size_t begin = raw.find_first_not_of(" \t\r\n");
+  if (begin == std::string::npos) return false;
+  std::size_t end = raw.find_last_not_of(" \t\r\n");
+  std::string value = raw.substr(begin, end - begin + 1);
+  if (value.size() < 4) return false;
+
+  // A run of one character: 00000000, FFFFFFFF, ........, the blanks of an unprogrammed board.
+  if (value.find_first_not_of(value[0]) == std::string::npos) return false;
+  // And a UUID of one: 00000000-0000-…, FFFFFFFF-FFFF-….
+  std::string bare;
+  for (char c : value) {
+    if (c != '-') bare.push_back(c);
+  }
+  if (bare.size() >= 4 && bare.find_first_not_of(bare[0]) == std::string::npos) return false;
+
+  std::string lower;
+  lower.reserve(value.size());
+  for (char c : value) lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+
+  /*
+   * ⚠️ THE PLACEHOLDERS BOARDS SHIP WITH. Thousands of machines report "To be filled by O.E.M." as their
+   * serial, so it would relate every one of them to every other on the device page: a value that
+   * identifies nothing is worse than none.
+   */
+  static const char* const kPlaceholders[] = {
+      "none",
+      "n/a",
+      "default string",
+      "to be filled by o.e.m.",
+      "to be filled by oem",
+      "system serial number",
+      "chassis serial number",
+      "base board serial number",
+      "not specified",
+      "not applicable",
+      "not available",
+      "o.e.m.",
+      "oem",
+      "invalid",
+      "unknown",
+      "serial",
+      "123456789",
+      "0123456789",
+      "1234567890",
+      "03000200-0400-0500-0006-000700080009",
+  };
+  for (const char* placeholder : kPlaceholders) {
+    if (lower == placeholder) return false;
+  }
+  return true;
+}
+
+namespace {
+
+/// Words for a query string: unreserved characters as they are, everything else %XX.
+std::string PercentEncode(const std::string& text) {
+  static const char kHex[] = "0123456789ABCDEF";
+  std::string out;
+  for (unsigned char c : text) {
+    if (std::isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~') {
+      out.push_back(static_cast<char>(c));
+    } else {
+      out.push_back('%');
+      out.push_back(kHex[c >> 4]);
+      out.push_back(kHex[c & 0x0F]);
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+std::string DeviceSignalsHeader(const MachineSignals& signals, const std::string& environment_id) {
+  const char separator = static_cast<char>(0x1f);
+  std::string header;
+  auto add = [&header](const char* name, const std::string& value) {
+    if (value.empty()) return;
+    if (!header.empty()) header.push_back('&');
+    header += name;
+    header.push_back('=');
+    header += value;
+  };
+  /*
+   * ⚠️ EACH HASHED WITH ITS OWN NAME, as well as the environment: a disk whose serial happened to equal
+   * a board's must not read as the same signal, and nothing one merchant receives matches another's.
+   */
+  auto hashed = [&](const char* name, const std::string& raw) {
+    if (raw.empty()) return std::string();
+    return Base64UrlEncode(Sha256(raw + separator + name + separator + environment_id));
+  };
+
+  add("tpm", hashed("tpm", signals.tpm));
+  add("sys_serial", hashed("sys_serial", signals.system_serial));
+  add("sys_uuid", hashed("sys_uuid", signals.system_uuid));
+  add("board", hashed("board", signals.board_serial));
+  add("disk", hashed("disk", signals.disk_serial));
+  add("user", hashed("user", signals.username));
+  add("os", PercentEncode(signals.os_name.substr(0, 100)));
+  add("ver", PercentEncode(signals.os_version.substr(0, 40)));
+  add("build", PercentEncode(signals.os_build.substr(0, 40)));
+  if (signals.installed_at > 0) add("install", std::to_string(signals.installed_at));
+  return header;
 }
 
 /// `POST /v1/client/billing/checkout-sessions`'s body, for `CreateCheckout` and its test.
@@ -2982,6 +3088,15 @@ class ClientImpl : public Client, public std::enable_shared_from_this<ClientImpl
      */
     request.headers["X-Grantry-Device"] = device_hash_;
     request.headers["X-Grantry-Device-Platform"] = internal::PlatformName();
+    /*
+     * What the machine says beyond its SID (migration 0441): the TPM, serials and system, each hardware
+     * value hashed. Read once, on the first request rather than at construction, because the TPM can take
+     * a few hundred milliseconds to answer and constructing a client must stay instant.
+     */
+    std::call_once(signals_once_, [this] {
+      device_signals_ = internal::DeviceSignalsHeader(internal::ReadMachineSignals(), options_.environment_id);
+    });
+    if (!device_signals_.empty()) request.headers["X-Grantry-Device-Signals"] = device_signals_;
     request.headers["X-Grantry-Sdk"] = std::string("grantry-cpp/") + Version();
 
     /*
@@ -3496,6 +3611,9 @@ class ClientImpl : public Client, public std::enable_shared_from_this<ClientImpl
   TokenVerifier verifier_;
 
   std::string device_hash_;
+  /// `X-Grantry-Device-Signals`, read on the first request (`ReadMachineSignals` is slow).
+  std::once_flag signals_once_;
+  std::string device_signals_;
   /// Computed once at construction: hashing the whole executable on every
   /// request would read it from disk on the sign-in path.
   std::string application_hash_;
@@ -3715,7 +3833,7 @@ Result<std::shared_ptr<Client>> Client::Create(Options options) {
  * sources without the CMake file; keep it equal to that line.
  */
 #ifndef GRANTRY_VERSION
-#define GRANTRY_VERSION "0.8.0"
+#define GRANTRY_VERSION "0.9.0"
 #endif
 
 const char* Version() { return GRANTRY_VERSION; }
